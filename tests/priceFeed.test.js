@@ -87,6 +87,37 @@ describe("price feed reconnects", () => {
     expect(host(sockets[1])).toBe("wss://data-stream.binance.vision");
   });
 
+  it("restarts on the next host when a connection never sends prices", () => {
+    engine.connectWebSocket();
+    jest.advanceTimersByTime(25000); // open but silent, like a blocked host
+    expect(sockets[0].readyState).toBe(3); // watchdog terminated it
+
+    closeSocket(sockets[0]);
+    jest.runOnlyPendingTimers();
+    expect(host(sockets[1])).toBe("wss://stream.binance.com:9443");
+  });
+
+  it("moves on when a working feed goes quiet", () => {
+    engine.connectWebSocket();
+    sockets[0].emit("message", Buffer.from("{}"));
+    jest.advanceTimersByTime(25000);
+    expect(sockets[0].readyState).toBe(3);
+
+    closeSocket(sockets[0]);
+    jest.runOnlyPendingTimers();
+    expect(host(sockets[1])).toBe("wss://stream.binance.com:9443");
+  });
+
+  it("leaves a feed alone while prices keep arriving", () => {
+    engine.connectWebSocket();
+    for (let i = 0; i < 10; i++) {
+      sockets[0].emit("message", Buffer.from("{}"));
+      jest.advanceTimersByTime(5000);
+    }
+    expect(sockets[0].readyState).toBe(0);
+    expect(sockets).toHaveLength(1);
+  });
+
   it("keeps the stream format the engine parses", () => {
     engine.activeSymbols = new Set(["btcusdt", "ethusdt"]);
     engine.connectWebSocket();

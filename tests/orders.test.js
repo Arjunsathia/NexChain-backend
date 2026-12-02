@@ -256,3 +256,32 @@ describe("leaderboard", () => {
     expect(res.body[0].equity).toBeCloseTo(10000);
   });
 });
+
+describe("reserved cash counts toward equity", () => {
+  const balance = () => request(app).get(`/api/purchases/balance/${alice.user.id}`).set(auth);
+
+  it("reports cash reserved by open buy orders, and releases it on cancel", async () => {
+    const { body } = await placeOrder({ type: "buy", category: "limit", limit_price: 40000, quantity: 0.05 });
+    let res = await balance();
+    expect(res.body.virtualBalance).toBeCloseTo(8000);
+    expect(res.body.reservedBalance).toBeCloseTo(2000);
+
+    await request(app).put(`/api/orders/cancel/${body.order._id}`).set(auth);
+    res = await balance();
+    expect(res.body.virtualBalance).toBeCloseTo(10000);
+    expect(res.body.reservedBalance).toBe(0);
+  });
+
+  it("counts a buy OCO's reservation once", async () => {
+    await placeOCO({ type: "buy", quantity: 0.1, tp_limit_price: 40000, sl_stop_price: 60000 });
+    const res = await balance();
+    expect(res.body.virtualBalance + res.body.reservedBalance).toBeCloseTo(10000);
+  });
+
+  it("keeps leaderboard equity unchanged when cash moves into an order", async () => {
+    await buyMarket(0.1); // 5,000 cash + 5,000 BTC
+    await placeOrder({ type: "buy", category: "limit", limit_price: 40000, quantity: 0.05 }); // reserves 2,000
+    const res = await request(app).get("/api/users/leaderboard").set(auth);
+    expect(res.body[0].equity).toBeCloseTo(10000);
+  });
+});

@@ -183,9 +183,14 @@ exports.getUserBalance = async (req, res) => {
       });
     }
 
+    const { getReservedBalances } = require("../utils/orderLocks");
+    const reserved = (await getReservedBalances([user_id])).get(user_id) || 0;
+
     res.json({
       success: true,
       virtualBalance: user.virtualBalance,
+      // Held by open buy orders: not spendable, but still part of equity
+      reservedBalance: reserved,
     });
   } catch (err) {
     console.error("Balance fetch error:", err);

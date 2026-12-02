@@ -8,6 +8,7 @@ const portfolioSnapshotSchema = new mongoose.Schema({
   holdingsValue: { type: Number, required: true },
   invested: { type: Number, required: true }, // cost basis of the holdings
   cash: { type: Number, required: true },
+  reserved: { type: Number, default: 0 }, // cash held by open buy orders
 });
 
 portfolioSnapshotSchema.index({ user_id: 1, at: 1 }, { unique: true });

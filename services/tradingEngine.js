@@ -38,6 +38,12 @@ const priceStreamHosts = (preferred = process.env.BINANCE_WS_URL) =>
   [...new Set([preferred, ...DEFAULT_WS_HOSTS].filter(Boolean).map((h) => h.replace(/\/+$/, "")))];
 
 const PRICE_FRESHNESS_MS = 20000;
+// A blocked host can accept the connection and then send nothing, which never
+// fires "close". The handshake timeout covers hosts that hang while connecting;
+// the watchdog restarts (on the next host) a feed that goes quiet this long.
+const HANDSHAKE_TIMEOUT_MS = 10000;
+const FEED_STALL_MS = 20000;
+const WATCHDOG_INTERVAL_MS = 5000;
 const MAX_ORDERS_PER_TICK = 500;
 const EXPECTED_ERRORS = [
   "Price condition not met",
@@ -85,6 +91,7 @@ class TradingEngine {
   stop() {
     (this.tasks || []).forEach((task) => task.stop());
     this.tasks = [];
+    clearInterval(this.feedWatchdog);
     if (this.ws) {
       const ws = this.ws;
       this.ws = null; // tells the close handler not to reconnect
@@ -295,18 +302,33 @@ class TradingEngine {
     const wsBase = hosts[this.wsHostIndex];
     const url = `${wsBase}/stream?streams=${streams}`;
 
-    this.ws = new WebSocket(url);
-    // A host that closes before sending any price (blocked, refused) is skipped
-    // on the next attempt; one that delivered data is kept.
+    const socket = new WebSocket(url, { handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
+    this.ws = socket;
+    // A host that closes before sending any price (blocked, refused), or goes
+    // quiet, is skipped on the next attempt; one that just dropped is kept.
     let receivedData = false;
+    let stalled = false;
+    let lastDataAt = Date.now();
+
+    clearInterval(this.feedWatchdog);
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastDataAt < FEED_STALL_MS) return;
+      stalled = true;
+      clearInterval(watchdog);
+      console.log(`[TRADING ] ⏱️  No prices from ${wsBase} for ${FEED_STALL_MS / 1000}s; restarting the feed`);
+      socket.terminate(); // fires "close", which reconnects
+    }, WATCHDOG_INTERVAL_MS);
+    watchdog.unref?.();
+    this.feedWatchdog = watchdog;
 
     this.ws.on("open", () => {
       this.reconnectAttempts = 0;
     });
 
-      const alertService = require("./alertService"); // Lazy load or move to top
+    const alertService = require("./alertService");
 
     this.ws.on("message", (data) => {
+      lastDataAt = Date.now();
       if (!receivedData) {
         receivedData = true;
         console.log(`📡 [TRADING ]  Price feed connected via ${wsBase}`);
@@ -333,10 +355,11 @@ class TradingEngine {
     });
 
     this.ws.on("close", () => {
+      clearInterval(watchdog);
       // Avoid log spam if we closed it ourselves via sync
       if (this.ws === null) return;
 
-      if (!receivedData && hosts.length > 1) {
+      if ((!receivedData || stalled) && hosts.length > 1) {
         this.wsHostIndex = (this.wsHostIndex + 1) % hosts.length;
         console.log(`[TRADING ] ↪️  No prices from ${wsBase}; trying ${hosts[this.wsHostIndex]} next`);
       }

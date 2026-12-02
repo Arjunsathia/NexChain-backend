@@ -43,12 +43,14 @@ const snapshotAll = async () => {
       u.virtualBalance,
     ]),
   );
+  const { getReservedBalances } = require("../utils/orderLocks");
+  const reserved = await getReservedBalances([...values.keys()]);
   const at = startOfHour();
   await PortfolioSnapshot.bulkWrite(
     [...values].map(([user_id, v]) => ({
       updateOne: {
         filter: { user_id, at },
-        update: { $set: { ...v, cash: cash.get(user_id) ?? 0 } },
+        update: { $set: { ...v, cash: cash.get(user_id) ?? 0, reserved: reserved.get(user_id) || 0 } },
         upsert: true,
       },
     })),
