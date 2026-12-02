@@ -6,6 +6,7 @@ const Notification = require("../Models/Notification");
 const { isAdmin } = require("../middleware/authMiddleware");
 const { issueTokens } = require("../utils/tokens");
 const escapeHtml = require("../utils/escapeHtml");
+const emailOtp = require("../services/emailOtp");
 
 const supportInbox = () => process.env.SUPPORT_EMAIL || process.env.EMAIL_USER;
 
@@ -97,9 +98,24 @@ const updateUser = async (req, res) => {
       return res.status(409).json({ message: "Username already taken" });
     }
 
+    // Users must prove they own a new address before it replaces the old one:
+    // otherwise anyone could claim an email they don't control, and its real
+    // owner signing in with Google later would land in their account.
+    // Admins change emails directly.
+    let pendingEmail;
+    if (emailChanged && !isAdmin(req.user)) {
+      const wait = await emailOtp.resendWait(email, { purpose: emailOtp.PURPOSE.EMAIL_CHANGE, userId: user.id });
+      if (wait > 0) {
+        return res.status(429).json({ message: `Please wait ${wait}s before requesting another code.` });
+      }
+      await User.updateOne({ id: user.id }, { $set: { pendingEmail: email } });
+      await emailOtp.sendCode(email, { purpose: emailOtp.PURPOSE.EMAIL_CHANGE, userId: user.id });
+      pendingEmail = email;
+    }
+
     // Update basic user information
     if (name) user.name = name;
-    if (emailChanged) user.email = email;
+    if (emailChanged && !pendingEmail) user.email = email;
     if (phone) user.phone = phone;
     if (user_name) user.user_name = user_name;
 
@@ -179,6 +195,14 @@ const updateUser = async (req, res) => {
     // Process password update if provided
     const pass = newPassword || req.body.newPassword;
     if (pass && pass.trim() !== "") {
+      // Accounts created with Google have no password. Setting a first one goes
+      // through the emailed reset link, which proves the inbox is theirs.
+      if (!user.password) {
+        return res.status(400).json({
+          message:
+            "This account signs in with Google and has no password yet. Use \"Forgot password\" on the sign-in page to set one.",
+        });
+      }
       if (!currentPassword)
         return res.status(400).json({ message: "Current password required" });
 
@@ -201,7 +225,7 @@ const updateUser = async (req, res) => {
 
     // Changing your own password keeps this session alive with fresh tokens
     const accessToken =
-      revokeSessions && req.user.id === user.id ? issueTokens(res, user) : undefined;
+      revokeSessions && req.user.id === user.id ? await issueTokens(res, user) : undefined;
 
     // Log this action for auditing purposes
     try {
@@ -240,8 +264,11 @@ const updateUser = async (req, res) => {
     }
 
     res.json({
-      message: "Profile updated successfully",
+      message: pendingEmail
+        ? `We sent a code to ${pendingEmail}. Enter it to finish changing your email.`
+        : "Profile updated successfully",
       accessToken,
+      pendingEmail,
       user: {
         id: user.id,
         name: user.name,
@@ -518,7 +545,8 @@ const LEADERBOARD_TTL_MS = 60 * 1000;
 const RESET_EXCLUSION_MS = 24 * 60 * 60 * 1000;
 let leaderboardCache = { at: 0, data: null };
 
-// Ranks traders by equity: cash plus holdings at the engine's cached live price
+// Ranks traders by equity: cash (including cash reserved by open buy orders)
+// plus holdings at the engine's cached live price
 // (falling back to average cost). Accounts reset in the last 24h are left out.
 const getLeaderboard = async (req, res) => {
   try {
@@ -543,10 +571,15 @@ const getLeaderboard = async (req, res) => {
       .select("name user_name image virtualBalance role id")
       .lean();
 
-    const holdingsValue = await valueHoldings(users.map((u) => u.id));
+    const { getReservedBalances } = require("../utils/orderLocks");
+    const ids = users.map((u) => u.id);
+    const [holdingsValue, reserved] = await Promise.all([valueHoldings(ids), getReservedBalances(ids)]);
 
     const ranked = users
-      .map((u) => ({ ...u, equity: u.virtualBalance + (holdingsValue.get(u.id)?.holdingsValue || 0) }))
+      .map((u) => ({
+        ...u,
+        equity: u.virtualBalance + (reserved.get(u.id) || 0) + (holdingsValue.get(u.id)?.holdingsValue || 0),
+      }))
       .sort((a, b) => b.equity - a.equity)
       .slice(0, 10);
 
@@ -558,10 +591,66 @@ const getLeaderboard = async (req, res) => {
   }
 };
 
+/**
+ * @desc    Finish an email change with the code sent to the new address
+ * @route   POST /api/users/:id/confirm-email
+ */
+const confirmEmailChange = async (req, res) => {
+  try {
+    const user = await User.findOne({ id: req.params.id }).select("+pendingEmail");
+    if (!user || !user.pendingEmail) {
+      return res.status(400).json({ message: "There's no email change waiting to be confirmed" });
+    }
+
+    const newEmail = user.pendingEmail;
+    const result = await emailOtp.verifyCode(newEmail, req.body.otp, {
+      purpose: emailOtp.PURPOSE.EMAIL_CHANGE,
+      userId: user.id,
+    });
+    if (!result.ok) {
+      return res.status(400).json(
+        result.attemptsLeft === undefined
+          ? { message: "This code has expired. Save your new email again to get a new one." }
+          : { message: "Incorrect code", attemptsLeft: result.attemptsLeft },
+      );
+    }
+
+    // Someone may have registered the address since the code was sent
+    if (await User.exists({ email: newEmail, id: { $ne: user.id } })) {
+      user.pendingEmail = undefined;
+      await user.save();
+      return res.status(409).json({ message: "Email already in use" });
+    }
+
+    user.email = newEmail;
+    user.emailVerified = true;
+    user.pendingEmail = undefined;
+    await user.save();
+
+    res.json({
+      message: "Email updated",
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        user_name: user.user_name,
+        role: user.role,
+        image: user.image,
+      },
+    });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "Email already in use" });
+    console.error("Confirm email error:", error);
+    res.status(500).json({ message: "Server error" });
+  }
+};
+
 module.exports = {
   getUsers,
   getUserById,
   updateUser,
+  confirmEmailChange,
   updateProfileImage, // Export the new function
   deleteUser,
   contactUser,

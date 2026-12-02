@@ -1,7 +1,7 @@
 const User = require("../Models/userModel");
 const OTP = require("../Models/otpModel");
-const { generateOTP, hashOTP } = require("../utils/otpUtils");
-const { sendOTPEmail, sendEmail } = require("../utils/emailService");
+const { sendEmail } = require("../utils/emailService");
+const emailOtp = require("../services/emailOtp");
 const { v4: uuidv4 } = require("uuid");
 const bcrypt = require("bcrypt");
 const asyncHandler = require("express-async-handler");
@@ -16,13 +16,35 @@ const {
   sessionUser,
   verifyAccessToken,
   verifyRefreshToken,
+  claimRefreshToken,
+  endSession,
+  isRecentAuth,
 } = require("../utils/tokens");
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 /** Revokes every outstanding access and refresh token for the user */
 const revokeSessions = (userId) =>
-  User.updateOne({ id: userId }, { $inc: { tokenVersion: 1 } });
+  User.updateOne({ id: userId }, { $inc: { tokenVersion: 1 }, $set: { refreshSessions: [] } });
+
+// A real bcrypt hash of a random string, compared against when an account has
+// no password so every failed login costs the same time
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString("hex"), 10);
+
+/** Tells an existing owner that someone tried to sign up with their email */
+const sendAccountExistsEmail = (email) => {
+  const frontendUrl = process.env.CLIENT_URL || "http://localhost:5173";
+  return sendEmail(
+    email,
+    "You already have a NexChain account",
+    `
+    <h1>You already have an account</h1>
+    <p>Someone (hopefully you) tried to create a NexChain account with this email address, which is already registered.</p>
+    <p>To sign in, go to <a href="${frontendUrl}/auth">${frontendUrl}/auth</a>. If you've forgotten your password, use "Forgot password" there.</p>
+    <p>If this wasn't you, you can ignore this email. Nothing about your account has changed.</p>
+  `,
+  );
+};
 
 /**
  * Second factor for logins. Returns true when the request may proceed; otherwise
@@ -47,17 +69,6 @@ const passSecondFactor = async (user, code, res) => {
   return true;
 };
 
-const createEmailOTP = async (email) => {
-  const otp = generateOTP();
-  await OTP.create({
-    email,
-    otpHash: hashOTP(otp, process.env.OTP_SECRET),
-    expiresAt: new Date(Date.now() + 10 * 60 * 1000),
-    attemptsLeft: 3,
-  });
-  await sendOTPEmail(email, otp);
-};
-
 /**
  * @desc    Register a new user
  * @route   POST /api/auth/register
@@ -67,32 +78,37 @@ const register = asyncHandler(async (req, res) => {
   const email = req.body.email.toLowerCase();
   const user_name = req.body.user_name.toLowerCase();
 
-  if (await User.findOne({ email })) {
-    res.status(400).json({ message: "Email already in use" });
-    return;
-  }
+  // Usernames are public, so saying one is taken reveals nothing
   if (await User.findOne({ user_name })) {
     res.status(400).json({ message: "Username already taken" });
     return;
   }
 
-  const user = await User.create({
-    id: uuidv4(),
-    name,
-    email,
-    phone,
-    user_name,
-    password: await bcrypt.hash(password, 10),
-    role: "user", // never taken from the request
-    emailVerified: false,
-  });
-
-  await createEmailOTP(email);
+  // The response is the same whether or not the email is registered, so signup
+  // can't be used to find out who has an account. An existing owner gets an
+  // email instead of a code; no second account, and no change to theirs.
+  const passwordHash = await bcrypt.hash(password, 10);
+  const existing = await User.findOne({ email });
+  if (existing) {
+    await sendAccountExistsEmail(email);
+  } else {
+    await User.create({
+      id: uuidv4(),
+      name,
+      email,
+      phone,
+      user_name,
+      password: passwordHash,
+      role: "user", // never taken from the request
+      emailVerified: false,
+    });
+    await emailOtp.sendCode(email);
+  }
 
   res.status(201).json({
     success: true,
     message: "Registration successful. Please verify your email.",
-    email: user.email,
+    email,
   });
 });
 
@@ -102,27 +118,16 @@ const register = asyncHandler(async (req, res) => {
  */
 const verifyEmailOTP = asyncHandler(async (req, res) => {
   const email = req.body.email.toLowerCase();
-  const otpHash = hashOTP(req.body.otp, process.env.OTP_SECRET);
 
-  const otpRecord = await OTP.findOne({ email, used: false }).sort({ createdAt: -1 });
-
-  if (!otpRecord || new Date() > otpRecord.expiresAt || otpRecord.attemptsLeft <= 0) {
-    res.status(400).json({ message: "Invalid or expired OTP" });
+  const result = await emailOtp.verifyCode(email, req.body.otp);
+  if (!result.ok) {
+    res.status(400).json(
+      result.attemptsLeft === undefined
+        ? { message: "Invalid or expired OTP" }
+        : { message: "Invalid OTP", attemptsLeft: result.attemptsLeft },
+    );
     return;
   }
-
-  const matches =
-    otpRecord.otpHash.length === otpHash.length &&
-    crypto.timingSafeEqual(Buffer.from(otpRecord.otpHash), Buffer.from(otpHash));
-  if (!matches) {
-    otpRecord.attemptsLeft -= 1;
-    await otpRecord.save();
-    res.status(400).json({ message: "Invalid OTP", attemptsLeft: otpRecord.attemptsLeft });
-    return;
-  }
-
-  otpRecord.used = true;
-  await otpRecord.save();
 
   const user = await User.findOne({ email });
   if (!user) {
@@ -148,12 +153,10 @@ const login = asyncHandler(async (req, res) => {
     $or: [{ email: identifier }, { user_name: identifier }],
   });
 
-  if (
-    !user ||
-    user.isDeleted ||
-    !user.password ||
-    !(await bcrypt.compare(password, user.password))
-  ) {
+  // Compare against a dummy hash when there's no password, so a missing
+  // account takes as long to reject as a wrong password
+  const passwordOk = await bcrypt.compare(String(password), user?.password || DUMMY_HASH);
+  if (!user || user.isDeleted || !user.password || !passwordOk) {
     res.status(401).json({ message: "Invalid email or password" });
     return;
   }
@@ -173,7 +176,7 @@ const login = asyncHandler(async (req, res) => {
   user.lastLogin = new Date();
   await user.save();
 
-  const accessToken = issueTokens(res, user);
+  const accessToken = await issueTokens(res, user);
   res.json({ success: true, user: sessionUser(user), accessToken });
 });
 
@@ -187,7 +190,7 @@ const demoLogin = asyncHandler(async (req, res) => {
     return;
   }
   const user = await demoService.createDemoUser();
-  const accessToken = issueTokens(res, user);
+  const accessToken = await issueTokens(res, user);
   res.status(201).json({ success: true, user: sessionUser(user), accessToken });
 });
 
@@ -216,7 +219,17 @@ const refresh = asyncHandler(async (req, res) => {
     return;
   }
 
-  const accessToken = issueTokens(res, user);
+  // Each refresh token works once. Seeing a used one again means someone else
+  // has a copy, so every session of this user ends.
+  if (!(await claimRefreshToken(user.id, decoded.jti))) {
+    await revokeSessions(user.id);
+    clearAuthCookies(res);
+    res.status(401).json({ message: "Session expired, please log in again" });
+    return;
+  }
+
+  // Same device: keep its session id and when it signed in
+  const accessToken = await issueTokens(res, user, { sid: decoded.sid, auth: decoded.auth });
   res.json({ success: true, accessToken, user: sessionUser(user) });
 });
 
@@ -238,12 +251,27 @@ const setup2FA = asyncHandler(async (/** @type {AuthRequest} */ req, res) => {
     return;
   }
 
-  const currentCode = req.body?.currentToken || req.query?.currentToken;
-  if (twoFactor.isEnabled(user) && !twoFactor.verifyCode(user, String(currentCode || ""))) {
-    res.status(400).json({
-      message: "2FA is already enabled. Enter a current code to replace it.",
-      error: "2FA is already enabled. Enter a current code to replace it.",
-    });
+  if (twoFactor.isEnabled(user)) {
+    // Replacing an active setup needs a current code
+    if (!twoFactor.verifyCode(user, String(req.body?.currentToken || ""))) {
+      res.status(400).json({
+        message: "2FA is already enabled. Enter a current code to replace it.",
+        error: "2FA is already enabled. Enter a current code to replace it.",
+      });
+      return;
+    }
+  } else if (user.password) {
+    // Turning it on needs the password, so a stolen session can't lock the owner out
+    const password = req.body?.password;
+    if (!password || !(await bcrypt.compare(String(password), user.password))) {
+      const message = password ? "Incorrect password" : "Enter your password to set up 2FA";
+      res.status(400).json({ message, error: message, passwordRequired: true });
+      return;
+    }
+  } else if (!isRecentAuth(req.auth)) {
+    // Google sign-ups have no password: ask for a fresh sign-in instead
+    const message = "For your security, sign out and sign back in with Google, then set up 2FA within 15 minutes.";
+    res.status(403).json({ message, error: message, reauthRequired: true });
     return;
   }
 
@@ -324,6 +352,42 @@ const getGoogleProfileFromAccessToken = async (accessToken) => {
   return profile;
 };
 
+const isDuplicateKey = (err, field) => err?.code === 11000 && Boolean(err.keyPattern?.[field]);
+
+/**
+ * Creates a user for a first Google sign-in with a username derived from the
+ * email. The unique index decides username clashes, so two sign-ins at once
+ * retry with a new suffix instead of failing. Returns null if another request
+ * created this email's account first.
+ */
+const createGoogleUser = async (email, profile) => {
+  const baseName = email.split("@")[0].replace(/[^a-z0-9]/g, "") || "user";
+  let userName = baseName;
+  if (await User.exists({ user_name: userName })) {
+    userName = `${baseName}${crypto.randomInt(1000, 1000000)}`;
+  }
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      return await User.create({
+        id: uuidv4(),
+        name: profile.name || userName,
+        email,
+        user_name: userName,
+        role: "user",
+        provider: "google",
+        emailVerified: true,
+        image: profile.picture,
+      });
+    } catch (err) {
+      if (isDuplicateKey(err, "email")) return null;
+      if (!isDuplicateKey(err, "user_name")) throw err;
+      userName = `${baseName}${crypto.randomInt(1000, 1000000)}`;
+    }
+  }
+  throw new Error("Could not create a unique username");
+};
+
 /**
  * @desc    Google Login
  * @route   POST /api/auth/google
@@ -379,30 +443,27 @@ const googleLogin = asyncHandler(async (req, res) => {
       return;
     }
     if (!(await passSecondFactor(user, totp, res))) return;
-  } else {
-    // Generate a unique, safe username based on the email address
-    const baseName = email.split("@")[0].replace(/[^a-z0-9]/g, "") || "user";
-    let userName = baseName;
-    while (await User.findOne({ user_name: userName })) {
-      userName = `${baseName}${Math.floor(Math.random() * 1000)}`;
-    }
 
-    user = await User.create({
-      id: uuidv4(),
-      name: profile.name || userName,
-      email,
-      user_name: userName,
-      role: "user",
-      provider: "google",
-      emailVerified: true,
-      image: profile.picture,
-    });
+    // An unverified signup for this email was never proven to belong to its
+    // owner. Google has now proven ownership, so drop the unverified password
+    // (someone else may know it) and any pending signup codes.
+    if (!user.emailVerified) {
+      user.emailVerified = true;
+      user.password = undefined;
+      await OTP.updateMany({ email, used: false }, { $set: { used: true } });
+    }
+  } else {
+    user = await createGoogleUser(email, profile);
+    if (!user) {
+      res.status(409).json({ message: "Sign-in is already in progress, please try again" });
+      return;
+    }
   }
 
   user.lastLogin = new Date();
   await user.save();
 
-  const accessToken = issueTokens(res, user);
+  const accessToken = await issueTokens(res, user);
   res.json({ success: true, user: sessionUser(user), accessToken });
 });
 
@@ -413,28 +474,14 @@ const googleLogin = asyncHandler(async (req, res) => {
 const resendOTP = asyncHandler(async (req, res) => {
   const email = req.body.email.toLowerCase();
 
+  // Same answer for unknown, verified and unverified emails, so this can't be
+  // used to find accounts. A code only goes out for an unverified account, at
+  // most once a minute (the page enforces the same wait).
   const user = await User.findOne({ email });
-  if (!user) {
-    res.status(404).json({ message: "User not found" });
-    return;
+  if (user && !user.emailVerified && !user.isDeleted && (await emailOtp.resendWait(email)) === 0) {
+    await emailOtp.sendCode(email);
   }
-  if (user.emailVerified) {
-    res.status(400).json({ message: "Email already verified" });
-    return;
-  }
-
-  // One code per minute
-  const existingOTP = await OTP.findOne({ email, used: false }).sort({ createdAt: -1 });
-  if (existingOTP) {
-    const timeDiff = (Date.now() - new Date(existingOTP.createdAt).getTime()) / 1000;
-    if (timeDiff < 60) {
-      res.status(429).json({ message: `Please wait ${Math.ceil(60 - timeDiff)}s before resending.` });
-      return;
-    }
-  }
-
-  await createEmailOTP(email);
-  res.json({ success: true, message: "OTP resent successfully" });
+  res.json({ success: true, message: "If that email is waiting to be verified, we've sent a new code." });
 });
 
 /**
@@ -468,11 +515,11 @@ const forgotPassword = asyncHandler(async (req, res) => {
 
   const emailSent = await sendEmail(user.email, "Password Reset Request", message);
   if (!emailSent) {
+    // Logged, not reported: an error here would reveal that the account exists
+    console.error("Password reset email could not be sent for user", user.id);
     user.resetPasswordToken = undefined;
     user.resetPasswordExpires = undefined;
     await user.save();
-    res.status(500).json({ message: "Email could not be sent" });
-    return;
   }
 
   res.json(genericResponse);
@@ -498,16 +545,19 @@ const resetPassword = asyncHandler(async (req, res) => {
   }
 
   user.password = await bcrypt.hash(password, 10);
+  // The link was emailed to this address, so opening it proves the inbox is theirs
+  user.emailVerified = true;
   user.resetPasswordToken = undefined;
   user.resetPasswordExpires = undefined;
   user.tokenVersion = (user.tokenVersion || 0) + 1;
+  user.refreshSessions = [];
   await user.save();
 
   res.json({ success: true, message: "Password updated successfully" });
 });
 
 /**
- * @desc    Logout: revokes the user's sessions and clears the auth cookies
+ * @desc    Logout on this device only; other devices stay signed in
  * @route   POST /api/auth/logout (also POST /api/users/logout)
  */
 const logout = asyncHandler(async (req, res) => {
@@ -516,12 +566,22 @@ const logout = asyncHandler(async (req, res) => {
     : null;
   const decoded =
     verifyRefreshToken(req.cookies.refreshToken) ||
-    verifyAccessToken(bearer || req.cookies.token);
+    verifyAccessToken(bearer);
 
-  if (decoded) await revokeSessions(decoded.id);
+  if (decoded?.sid) await endSession(decoded.id, decoded.sid);
   clearAuthCookies(res);
 
   res.status(200).json({ success: true, message: "Logged out successfully" });
+});
+
+/**
+ * @desc    Sign out on every device, including this one
+ * @route   POST /api/auth/logout-all
+ */
+const logoutAll = asyncHandler(async (/** @type {AuthRequest} */ req, res) => {
+  await revokeSessions(req.user.id);
+  clearAuthCookies(res);
+  res.json({ success: true, message: "Signed out on every device" });
 });
 
 module.exports = {
@@ -538,5 +598,6 @@ module.exports = {
   forgotPassword,
   resetPassword,
   logout,
+  logoutAll,
   revokeSessions,
 };

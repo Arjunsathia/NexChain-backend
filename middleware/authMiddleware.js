@@ -1,5 +1,5 @@
 const User = require("../Models/userModel");
-const { verifyAccessToken } = require("../utils/tokens");
+const { verifyAccessToken, activeSessionFilter } = require("../utils/tokens");
 const twoFactor = require("../services/twoFactor");
 
 /** Demo sandboxes stop working at demoExpiresAt, before the purge job deletes them */
@@ -32,16 +32,15 @@ const blockDemo =
   };
 
 /**
- * Accepts a Bearer access token (or the httpOnly `token` cookie) and checks it
- * against the database, so logout, password changes, freezes and role changes
- * take effect immediately. req.user.role always comes from the database.
+ * Accepts only a Bearer access token and checks it against the database, so
+ * logout, password changes, freezes and role changes take effect immediately.
+ * req.user.role always comes from the database. Cookies are never accepted
+ * here: the browser attaches them to requests other sites make (CSRF).
  */
 const protect = async (req, res, next) => {
   let token;
   if (req.headers.authorization && req.headers.authorization.startsWith("Bearer ")) {
     token = req.headers.authorization.split(" ")[1];
-  } else if (req.cookies && req.cookies.token) {
-    token = req.cookies.token;
   }
 
   if (!token) {
@@ -54,12 +53,14 @@ const protect = async (req, res, next) => {
   }
 
   try {
-    const user = await User.findOne({ id: decoded.id })
-      .select("id role tokenVersion isDeleted isDemo demoExpiresAt")
+    // Also no match once this device has signed out
+    const user = await User.findOne({ id: decoded.id, ...activeSessionFilter(decoded.sid) })
+      .select("id role tokenVersion isDeleted isFrozen isDemo demoExpiresAt")
       .lean();
     if (
       !user ||
       user.isDeleted ||
+      user.isFrozen ||
       isExpiredDemo(user) ||
       (user.tokenVersion || 0) !== decoded.tv
     ) {
@@ -67,6 +68,8 @@ const protect = async (req, res, next) => {
     }
 
     req.user = { id: user.id, role: user.role, isDemo: !!user.isDemo };
+    // Which device this is and when it last signed in (see utils/tokens.js)
+    req.auth = { sid: decoded.sid, auth: decoded.auth };
     next();
   } catch (error) {
     next(error);

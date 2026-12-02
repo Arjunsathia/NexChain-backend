@@ -92,7 +92,7 @@ describe("demo account limits", () => {
   it("can't enable 2FA, submit KYC or email support", async () => {
     const { auth } = await startDemo();
     expect((await request(app).post("/api/2fa/setup").set(auth)).status).toBe(403);
-    expect((await request(app).get("/api/auth/setup-totp").set(auth)).status).toBe(403);
+    expect((await request(app).post("/api/auth/setup-totp").set(auth)).status).toBe(403);
     expect((await request(app).post("/api/kyc/submit").set(auth)).status).toBe(403);
     expect((await request(app).post("/api/users/contact-support").set(auth)).status).toBe(403);
   });

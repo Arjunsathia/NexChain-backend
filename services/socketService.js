@@ -1,6 +1,6 @@
 const WebSocket = require("ws");
 const User = require("../Models/userModel");
-const { verifyAccessToken } = require("../utils/tokens");
+const { verifyAccessToken, activeSessionFilter } = require("../utils/tokens");
 
 // Clients authenticate with their first message: {"type":"AUTH","token":"<access token>"}.
 // The token is not put in the URL, where proxies and access logs would record it.
@@ -38,7 +38,7 @@ class SocketService {
         if (!decoded) return ws.close(4401, "Invalid token");
 
         try {
-          const user = await User.findOne({ id: decoded.id })
+          const user = await User.findOne({ id: decoded.id, ...activeSessionFilter(decoded.sid) })
             .select("id tokenVersion isDeleted")
             .lean();
           if (!user || user.isDeleted || (user.tokenVersion || 0) !== decoded.tv) {

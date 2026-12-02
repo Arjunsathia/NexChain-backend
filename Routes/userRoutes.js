@@ -4,6 +4,7 @@ const {
   getUsers,
   getUserById,
   updateUser,
+  confirmEmailChange,
   updateProfileImage,
   deleteUser,
   contactUser,
@@ -29,6 +30,7 @@ const DEMO_LOCKED_FIELDS = [
   "confirm_password",
   "password",
 ];
+const { otpLimiter } = require("../middleware/rateLimiters");
 const validate = require("../middleware/validation");
 const schemas = require("../utils/validationSchemas");
 const upload = require("../middleware/uploadMiddleware");
@@ -57,6 +59,17 @@ router.put(
   blockDemo(DEMO_LOCKED_FIELDS),
   validate(schemas.updateUser),
   updateUser,
+);
+
+// Finish an email change with the code sent to the new address
+router.post(
+  "/:id/confirm-email",
+  otpLimiter,
+  protect,
+  selfOrAdmin("id"),
+  blockDemo(),
+  validate(schemas.confirmEmail),
+  confirmEmailChange,
 );
 
 // ✅ DELETE ROUTE

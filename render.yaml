@@ -22,6 +22,9 @@ services:
         sync: false
       - key: CORS_ORIGINS
         sync: false
+      # 2 while the Vercel frontend proxies /api (vercel.json); 1 for Render alone
+      - key: TRUST_PROXY_HOPS
+        value: "2"
       - key: MONGO_URI
         sync: false
       - key: JWT_SECRET

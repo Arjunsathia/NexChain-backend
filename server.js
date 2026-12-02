@@ -37,8 +37,12 @@ const twoFactorRoutes = require("./Routes/twoFactorRoutes");
 
 const app = express();
 
-// Behind Render's proxy: use X-Forwarded-For for req.ip (rate limits, audit logs)
-app.set("trust proxy", 1);
+// Proxies in front of the app whose X-Forwarded-For entries are trusted for
+// req.ip (rate limits, audit logs). 1 = Render alone. Set TRUST_PROXY_HOPS=2
+// when the frontend proxies /api through Vercel, or every user shares
+// Vercel's IPs and so one rate limit.
+const trustProxyHops = Number.parseInt(process.env.TRUST_PROXY_HOPS, 10);
+app.set("trust proxy", Number.isInteger(trustProxyHops) && trustProxyHops >= 0 ? trustProxyHops : 1);
 
 // CORS configuration (CORS_ORIGINS: comma-separated extra origins)
 const allowedOrigins = [
@@ -50,9 +54,11 @@ const allowedOrigins = [
 
 // In development, also accept the Vite dev server on any home-network address
 // (phones testing over Wi-Fi), so a new router-assigned IP doesn't break login.
+// Ports: 5173 (vite dev), 5174 (vite's fallback when 5173 is already taken by
+// another project) and 4173 (vite preview). Any other port stays blocked.
 // Production only ever accepts CLIENT_URL / CORS_ORIGINS.
 const LOCAL_DEV_ORIGIN =
-  /^http:\/\/(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}):5173$/;
+  /^http:\/\/(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}):(5173|5174|4173)$/;
 const isDevOrigin = (origin) => process.env.NODE_ENV !== "production" && LOCAL_DEV_ORIGIN.test(origin);
 
 const corsOptions = {

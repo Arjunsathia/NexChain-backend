@@ -5,7 +5,10 @@ const userSchema = new mongoose.Schema(
     id: { type: String, required: true, unique: true },
     name: { type: String, required: true },
     email: { type: String, required: true, unique: true },
-    phone: { type: String, unique: true, sparse: true },
+    // Not unique on purpose: a unique phone would let signup reveal which numbers
+    // have accounts, and phones are never used to sign in or find a user.
+    // (config/db.js drops the old unique index.)
+    phone: { type: String },
     user_name: { type: String, required: true, unique: true },
     password: { type: String },
     role: {
@@ -100,6 +103,24 @@ const userSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    // One entry per issued refresh token; each is accepted once (utils/tokens.js)
+    refreshSessions: {
+      type: [
+        {
+          _id: false,
+          jti: String,
+          sid: String, // the signed-in device this token belongs to
+          expiresAt: Date,
+          replacedAt: Date,
+        },
+      ],
+      select: false,
+    },
+    // New address waiting for its emailed code (POST /api/users/:id/confirm-email)
+    pendingEmail: {
+      type: String,
+      select: false,
+    },
     // Password Reset Fields
     resetPasswordToken: {
       type: String,
@@ -125,12 +146,16 @@ const SECRET_FIELDS = [
   "twoFactorSecret",
   "twoFactorPendingSecret",
   "tokenVersion",
+  "refreshSessions",
   "lockVersion",
   "__v",
 ];
 
 userSchema.set("toJSON", {
   transform: (doc, ret) => {
+    // Lets settings offer a password change only to accounts that have one
+    // (Google sign-ups get one later through the reset link)
+    ret.hasPassword = !!ret.password;
     SECRET_FIELDS.forEach((field) => delete ret[field]);
     if (ret.kycData) {
       if (ret.kycData.idNumber) {

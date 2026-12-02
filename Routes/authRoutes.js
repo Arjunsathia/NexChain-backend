@@ -13,6 +13,7 @@ const {
   forgotPassword,
   resetPassword,
   logout,
+  logoutAll,
 } = require("../Controllers/authController");
 const { protect, blockDemo } = require("../middleware/authMiddleware");
 const {
@@ -34,12 +35,14 @@ router.post("/demo", demoLimiter, demoLogin);
 router.post("/google", googleLimiter, googleLogin);
 router.post("/refresh", refreshLimiter, refresh);
 router.post("/logout", logout);
+router.post("/logout-all", protect, logoutAll);
 
 router.post("/forgot-password", passwordResetLimiter, validate(schemas.forgotPassword), forgotPassword);
 router.post("/reset-password", passwordResetLimiter, validate(schemas.resetPassword), resetPassword);
 
 // Admin settings page (same flow as /api/2fa)
-router.get("/setup-totp", protect, blockDemo(), setup2FA);
+// POST: it creates a new pending secret, and the password travels in the body
+router.post("/setup-totp", protect, blockDemo(), setup2FA);
 router.post("/verify-totp", protect, blockDemo(), verify2FA);
 
 module.exports = router;

@@ -1,5 +1,9 @@
 // Attack replays for the Phase 1 audit findings (S1–S7, S11, S14, S18).
 // Every request here used to succeed; each must now be refused.
+jest.mock("../utils/emailService", () => ({
+  sendEmail: jest.fn().mockResolvedValue(true),
+  sendOTPEmail: jest.fn().mockResolvedValue(undefined),
+}));
 const request = require("supertest");
 const app = require("../server");
 const User = require("../Models/userModel");
@@ -191,7 +195,9 @@ describe("S4/S5 user profiles", () => {
       .set(auth)
       .send({ email: "new@test.com", currentPassword: alice.password });
     expect(ok.status).toBe(200);
-    expect(ok.body.user.email).toBe("new@test.com");
+    // The new address only takes over once its emailed code is entered
+    expect(ok.body.pendingEmail).toBe("new@test.com");
+    expect(ok.body.user.email).toBe(alice.user.email);
   });
 
   it("saving the profile with the unchanged email needs no password", async () => {
@@ -306,6 +312,9 @@ describe("CORS", () => {
     expect(await allowOrigin("http://localhost:5173")).toBe("http://localhost:5173");
     expect(await allowOrigin("http://192.168.1.8:5173")).toBe("http://192.168.1.8:5173");
     expect(await allowOrigin("http://10.0.0.20:5173")).toBe("http://10.0.0.20:5173");
+    // vite's fallback port (5173 taken by another project) and vite preview
+    expect(await allowOrigin("http://localhost:5174")).toBe("http://localhost:5174");
+    expect(await allowOrigin("http://localhost:4173")).toBe("http://localhost:4173");
   });
 
   it("never accepts other sites, or the wrong port", async () => {

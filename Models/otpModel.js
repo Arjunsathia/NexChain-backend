@@ -23,6 +23,16 @@ const otpSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    // "signup" (verify a new account) or "email-change" (confirm a new address).
+    // Codes created before this field existed are signup codes.
+    purpose: {
+      type: String,
+      default: "signup",
+    },
+    // For email-change codes: the account the new address belongs to
+    userId: {
+      type: String,
+    },
   },
   { timestamps: true },
 );
